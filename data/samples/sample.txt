@@ -1,0 +1,5 @@
+The Python programming language was created by Guido van Rossum and first released in 1991. It emphasises code readability.
+
+Python supports multiple programming paradigms including procedural, object-oriented, and functional programming.
+
+The Zen of Python, written by Tim Peters, is a collection of 19 aphorisms that capture the philosophy of Python.

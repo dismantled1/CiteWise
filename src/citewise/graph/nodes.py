@@ -43,21 +43,42 @@ from citewise.graph.prompts import (
     REWRITE_USER,
     ROUTE_SYSTEM,
     ROUTE_USER,
+    TABULAR_EXPLAIN_STRICT_SYSTEM,
+    TABULAR_EXPLAIN_SYSTEM,
+    TABULAR_EXPLAIN_USER,
+    TABULAR_SQL_ERROR_SECTION,
+    TABULAR_SQL_SYSTEM,
+    TABULAR_SQL_USER,
     UNTRUSTED_DOC_PREFIX,
     UNTRUSTED_DOC_SUFFIX,
+    UNTRUSTED_TABULAR_PREFIX,
+    UNTRUSTED_TABULAR_SUFFIX,
     UNTRUSTED_WEB_PREFIX,
     UNTRUSTED_WEB_SUFFIX,
     VERIFY_SYSTEM,
     VERIFY_USER,
+    sanitize_untrusted_text,
 )
 from citewise.graph.state import GraphState
 from citewise.llm import get_embeddings, get_fast_llm, get_llm
+from citewise.logging_setup import query_fingerprint
+from citewise.retrieval.bm25 import BM25Index
+from citewise.retrieval.hybrid import HybridRetriever, expand_parent_chunks, mmr_filter
+from citewise.retrieval.reranker import BaseReranker, get_reranker
+from citewise.retrieval.tabular import (
+    TabularEngine,
+    TabularError,
+    TabularExecutionResult,
+    TabularSnapshot,
+)
 from citewise.retrieval.vector_store import ChromaStore
 from citewise.schemas import AnswerResult, Citation
 from citewise.web.search import get_web_client, web_results_to_documents
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
+
+    from citewise.ingestion.registry import DocumentRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +119,7 @@ class RouteDecision(BaseModel):
     """Structured output for the route_question step."""
 
     route: Literal["documents", "tabular", "chitchat"] = Field(
+        default="documents",
         description="Classification of the question type",
     )
 
@@ -106,12 +128,39 @@ class VerifyResult(BaseModel):
     """Structured output for the verify_answer step."""
 
     grounded: bool = Field(
+        default=True,
         description="Whether every factual claim in the answer is supported by the context",
     )
     addresses_question: bool = Field(
+        default=True,
         description="Whether the answer actually addresses the user question",
     )
     reason: str = Field(default="", description="One-sentence explanation")
+
+
+class TabularSQLQuery(BaseModel):
+    """Structured output for generating a read-only DuckDB SELECT query."""
+
+    answerable: bool = Field(
+        default=False,
+        description="Whether the registered tabular schemas contain data to answer the question",
+    )
+    sql: str = Field(
+        default="",
+        description="A single read-only DuckDB SELECT query with LIMIT",
+    )
+    tables_used: list[str] = Field(
+        default_factory=list,
+        description="Names of registered tables queried",
+    )
+    columns_used: list[str] = Field(
+        default_factory=list,
+        description="Names of columns referenced in the query",
+    )
+    reason: str = Field(
+        default="",
+        description="Brief explanation of the query plan or why unanswerable",
+    )
 
 
 # ── Helper functions ──────────────────────────────────────────────
@@ -135,10 +184,15 @@ def _response_text(response: object) -> str:
     return str(content)
 
 
-def _system_refused(answer: str) -> bool:
+def system_refused(answer: str) -> bool:
     """Return True if answer text indicates missing information."""
     lower = answer.lower()
     return any(phrase in lower for phrase in _NOT_FOUND_PHRASES)
+
+
+def _system_refused(answer: str) -> bool:
+    """Backward-compatible internal alias for :func:`system_refused`."""
+    return system_refused(answer)
 
 
 def _format_context(docs: list[Document], *, wrap_untrusted: bool = True) -> str:
@@ -148,10 +202,12 @@ def _format_context(docs: list[Document], *, wrap_untrusted: bool = True) -> str
     """
     parts: list[str] = []
     for idx, doc in enumerate(docs, 1):
-        file_name = doc.metadata.get("file_name", "unknown")
-        page = doc.metadata.get("page", "")
-        sheet = doc.metadata.get("sheet", "")
-        url = doc.metadata.get("url", "")
+        file_name = sanitize_untrusted_text(str(doc.metadata.get("file_name", "unknown"))).replace(
+            "\n", " "
+        )
+        page = sanitize_untrusted_text(str(doc.metadata.get("page", ""))).replace("\n", " ")
+        sheet = sanitize_untrusted_text(str(doc.metadata.get("sheet", ""))).replace("\n", " ")
+        url = sanitize_untrusted_text(str(doc.metadata.get("url", ""))).replace("\n", " ")
         source_type = doc.metadata.get("source_type", "")
         if url and source_type == "web":
             loc = f", url: {url}"
@@ -161,47 +217,102 @@ def _format_context(docs: list[Document], *, wrap_untrusted: bool = True) -> str
             loc = f", sheet {sheet}"
         else:
             loc = ""
-        parts.append(f"[{idx}] (source: {file_name}{loc})\n{doc.page_content}")
+        body = sanitize_untrusted_text(doc.page_content) if wrap_untrusted else doc.page_content
+        parts.append(f"[{idx}] (source: {file_name}{loc})\n{body}")
     raw = "\n\n".join(parts)
     if not wrap_untrusted:
         return raw
     if docs and docs[0].metadata.get("source_type") == "web":
         return UNTRUSTED_WEB_PREFIX + raw + UNTRUSTED_WEB_SUFFIX
+    if docs and docs[0].metadata.get("source_type") == "tabular":
+        return UNTRUSTED_TABULAR_PREFIX + raw + UNTRUSTED_TABULAR_SUFFIX
     return UNTRUSTED_DOC_PREFIX + raw + UNTRUSTED_DOC_SUFFIX
+
+
+def _normalize_citations(
+    answer_text: str,
+    docs: list[Document],
+) -> tuple[str, list[Citation], list[Document]]:
+    """Build citations and ordered docs aligned 1..m with remapped ``[n]`` markers.
+
+    Valid markers are renumbered sequentially in order of first appearance so the
+    UI citation chips and verification context always match the inline numbers in
+    the answer text. Citation-sized out-of-range markers (``len(docs) < n < 100``,
+    e.g. hallucinated ``[99]``) are stripped cleanly while ``[0]`` and values
+    ``>= 100`` (e.g. ``array[0]``, ``[2024]``) are preserved verbatim.
+    """
+    remap: dict[int, int] = {}
+    cited_orig_indices: list[int] = []
+    for match in _CITE_RE.finditer(answer_text):
+        orig_idx = int(match.group(1))
+        if 1 <= orig_idx <= len(docs) and orig_idx not in remap:
+            remap[orig_idx] = len(cited_orig_indices) + 1
+            cited_orig_indices.append(orig_idx)
+
+    stripped_any = False
+
+    def _replace_marker(match: re.Match[str]) -> str:
+        nonlocal stripped_any
+        orig_idx = int(match.group(1))
+        new_idx = remap.get(orig_idx)
+        if new_idx is not None:
+            return f"[{new_idx}]"
+        if len(docs) < orig_idx < 100:
+            stripped_any = True
+            return ""
+        return match.group(0)
+
+    normalized_text = _CITE_RE.sub(_replace_marker, answer_text)
+    if stripped_any:
+        normalized_text = re.sub(r"[ \t]{2,}", " ", normalized_text)
+        normalized_text = re.sub(r"\s+([.,;:!?])", r"\1", normalized_text)
+    normalized_text = normalized_text.strip()
+
+    citations: list[Citation] = []
+    ordered_cited_docs: list[Document] = []
+    for orig_idx in cited_orig_indices:
+        doc = docs[orig_idx - 1]
+        ordered_cited_docs.append(doc)
+        source_type = doc.metadata.get("source_type", "")
+        is_web = source_type == "web"
+        is_tabular = source_type == "tabular"
+        url = str(doc.metadata.get("url") or "") or None
+        page_raw = doc.metadata.get("page", "")
+        page = None if (is_web or is_tabular) else (int(page_raw) if page_raw else None)
+        sheet = str(doc.metadata.get("sheet") or "") or None
+        source_file = (
+            str(doc.metadata.get("title") or url or doc.metadata.get("file_name", "web"))
+            if is_web
+            else str(doc.metadata.get("file_name", "unknown"))
+        )
+        raw_cols = str(doc.metadata.get("columns_used") or "")
+        columns_used = [c.strip() for c in raw_cols.split(",") if c.strip()] if is_tabular else []
+        table_name = (str(doc.metadata.get("table_name") or "") or None) if is_tabular else None
+        sql = (str(doc.metadata.get("sql") or "") or None) if is_tabular else None
+
+        citations.append(
+            Citation(
+                source_file=source_file,
+                page=page,
+                sheet=sheet,
+                snippet=doc.page_content[:300],
+                chunk_text=doc.page_content,
+                is_web=is_web,
+                url=url if is_web else None,
+                table_name=table_name,
+                columns_used=columns_used,
+                sql=sql,
+            )
+        )
+    return normalized_text, citations, ordered_cited_docs
 
 
 def _extract_citations(
     answer_text: str,
     docs: list[Document],
 ) -> list[Citation]:
-    """Extract [n] citation markers from answer text and map to documents."""
-    cited_indices: list[int] = []
-    for match in _CITE_RE.finditer(answer_text):
-        idx = int(match.group(1))
-        if 1 <= idx <= len(docs) and idx not in cited_indices:
-            cited_indices.append(idx)
-
-    citations: list[Citation] = []
-    for idx in cited_indices:
-        doc = docs[idx - 1]
-        is_web = doc.metadata.get("source_type") == "web"
-        url = str(doc.metadata.get("url") or "") or None
-        page_raw = doc.metadata.get("page", "")
-        page = None if is_web else (int(page_raw) if page_raw else None)
-        source_file = (
-            str(doc.metadata.get("title") or url or doc.metadata.get("file_name", "web"))
-            if is_web
-            else str(doc.metadata.get("file_name", "unknown"))
-        )
-        citations.append(
-            Citation(
-                source_file=source_file,
-                page=page,
-                snippet=doc.page_content[:200],
-                is_web=is_web,
-                url=url if is_web else None,
-            )
-        )
+    """Extract ``[n]`` citation markers from answer text and map to documents."""
+    _normalized, citations, _cited_docs = _normalize_citations(answer_text, docs)
     return citations
 
 
@@ -216,7 +327,7 @@ def _grade_single_doc(
         HumanMessage(
             content=GRADER_USER.format(
                 question=question,
-                document=doc.page_content,
+                document=sanitize_untrusted_text(doc.page_content),
             )
         ),
     ]
@@ -293,9 +404,18 @@ class GraphNodes:
         llm: BaseChatModel | None = None,
         fast_llm: BaseChatModel | None = None,
         settings: Settings | None = None,
+        bm25_index: BM25Index | None = None,
+        reranker: BaseReranker | None = None,
+        tabular_engine: TabularEngine | None = None,
+        registry: DocumentRegistry | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        self._injected_chroma = chroma_store is not None
         self.chroma_store = chroma_store
+        self.bm25_index = bm25_index
+        self.reranker = reranker
+        self.tabular_engine = tabular_engine
+        self.registry = registry
         self.llm = llm
         self.fast_llm = fast_llm
 
@@ -307,6 +427,42 @@ class GraphNodes:
                 settings=self.settings,
             )
         return self.chroma_store
+
+    def _get_bm25(self) -> BM25Index | None:
+        if self.bm25_index is not None:
+            return self.bm25_index
+        if self._injected_chroma:
+            return None
+        self.bm25_index = BM25Index(settings=self.settings)
+        return self.bm25_index
+
+    def _get_reranker(self) -> BaseReranker:
+        if self.reranker is None:
+            self.reranker = get_reranker(self.settings)
+        return self.reranker
+
+    def _get_tabular_session(
+        self,
+        doc_ids: list[str] | None = None,
+    ) -> TabularEngine | TabularSnapshot:
+        """Return an immutable snapshot when backed by stores, else direct engine."""
+        if self.tabular_engine is None:
+            self.tabular_engine = TabularEngine(settings=self.settings)
+        if self.chroma_store is not None or self.bm25_index is not None:
+            return self.tabular_engine.get_session_snapshot(
+                chroma_store=self.chroma_store,
+                bm25_index=self.bm25_index,
+                registry=self.registry,
+                doc_ids=doc_ids,
+            )
+        if not self.tabular_engine.has_tables() and self.settings.bm25_index_path.exists():
+            bm25 = BM25Index(persist_path=self.settings.bm25_index_path, settings=self.settings)
+            return self.tabular_engine.get_session_snapshot(
+                bm25_index=bm25,
+                registry=self.registry,
+                doc_ids=doc_ids,
+            )
+        return self.tabular_engine
 
     def _get_llm(self) -> BaseChatModel:
         if self.llm is None:
@@ -332,9 +488,7 @@ class GraphNodes:
         if not chat_history:
             return {"standalone_query": question, "trace": trace}
 
-        history_str = "\n".join(
-            f"Human: {h}\nAssistant: {a}" for h, a in chat_history
-        )
+        history_str = "\n".join(f"Human: {h}\nAssistant: {a}" for h, a in chat_history)
         messages: list[BaseMessage] = [
             SystemMessage(content=CONDENSE_SYSTEM),
             HumanMessage(
@@ -374,21 +528,81 @@ class GraphNodes:
             fallback_value="documents",
         )
         route = result.route
-        logger.info("route_question: %r -> %r", query, route)
+        logger.info("route_question: %s -> %r", query_fingerprint(query), route)
         return {"route": route, "trace": trace}
 
     # ── retrieve ──────────────────────────────────────────────────
 
     def retrieve(self, state: GraphState) -> dict[str, Any]:
-        """Retrieve top candidate documents from ChromaDB."""
+        """Retrieve candidate docs via hybrid/vector search, reranker, MMR, and parent-child."""
         query = state.get("standalone_query") or state.get("question", "")
+        doc_filter = state.get("doc_filter") or None
         store = self._get_store()
-        k = self.settings.top_k_candidates
-        results = store.similarity_search(query, k=k)
-        documents = [doc for doc, _score in results]
+        bm25 = self._get_bm25() if self.settings.use_hybrid else None
+        k_candidates = self.settings.top_k_candidates
+        k_final = self.settings.top_k_final
+
+        retriever = HybridRetriever(
+            chroma_store=store,
+            bm25_index=bm25,
+            settings=self.settings,
+        )
+        candidates = retriever.search(
+            query,
+            k=k_candidates,
+            use_hybrid=self.settings.use_hybrid,
+            doc_ids=doc_filter,
+        )
+
+        # When parent-child expansion is enabled, score/dedup over the full candidate
+        # pool BEFORE truncating to k_final so same-parent matches backfill properly.
+        pre_expand_k = len(candidates) if self.settings.use_parent_child else k_final
+        rerank_top_score: float | None = None
+        if self.settings.use_reranker and candidates:
+            reranker = self._get_reranker()
+            rerank_result = reranker.rerank(
+                query,
+                [doc for doc, _score in candidates],
+                top_k=pre_expand_k,
+                apply_mmr=True,
+                mmr_lambda=self.settings.mmr_lambda,
+                mmr_similarity_threshold=self.settings.mmr_similarity_threshold,
+            )
+            selected = rerank_result.docs_and_scores
+            rerank_top_score = rerank_result.top_score
+        else:
+            selected = mmr_filter(
+                candidates,
+                k=pre_expand_k,
+                lambda_mult=self.settings.mmr_lambda,
+                similarity_threshold=self.settings.mmr_similarity_threshold,
+            )
+
+        if self.settings.use_parent_child and selected:
+            selected = expand_parent_chunks(
+                selected,
+                chroma_store=store,
+                bm25_index=bm25,
+            )[:k_final]
+
+        documents = [doc for doc, _score in selected]
         trace = [*state.get("trace", []), "retrieve"]
-        logger.info("Retrieved %d candidate chunks for query: %s", len(documents), query)
-        return {"documents": documents, "trace": trace}
+        score_str = f"{rerank_top_score:.4f}" if rerank_top_score is not None else "n/a"
+        logger.info(
+            "Retrieved %d docs from %d candidates (hybrid=%s, rerank=%s, parent=%s, top=%s)",
+            len(documents),
+            len(candidates),
+            self.settings.use_hybrid,
+            self.settings.use_reranker,
+            self.settings.use_parent_child,
+            score_str,
+        )
+        return {
+            "documents": documents,
+            "retrieved_count": len(candidates),
+            "rerank_top_score": rerank_top_score,
+            "trace": trace,
+        }
 
     # ── grade_documents ───────────────────────────────────────────
 
@@ -396,18 +610,32 @@ class GraphNodes:
         """Grade retrieved documents in parallel, keeping relevant ones."""
         query = state.get("standalone_query") or state.get("question", "")
         documents = state.get("documents", [])
-        llm = self._get_fast_llm()
+        rerank_top_score = state.get("rerank_top_score")
 
         if not documents:
             trace = [*state.get("trace", []), "grade_documents"]
-            return {"relevant_docs": [], "trace": trace}
+            return {"relevant_docs": [], "passed_count": 0, "trace": trace}
+
+        min_score = self.settings.effective_rerank_min_score
+        if (
+            self.settings.use_reranker
+            and min_score is not None
+            and rerank_top_score is not None
+            and rerank_top_score < min_score
+        ):
+            trace = [*state.get("trace", []), "grade_documents"]
+            logger.info(
+                "Top rerank score %.4f < RERANK_MIN_SCORE %.4f; skipping LLM grading",
+                rerank_top_score,
+                min_score,
+            )
+            return {"relevant_docs": [], "passed_count": 0, "trace": trace}
+
+        llm = self._get_fast_llm()
 
         max_workers = min(10, len(documents))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(_grade_single_doc, doc, query, llm)
-                for doc in documents
-            ]
+            futures = [executor.submit(_grade_single_doc, doc, query, llm) for doc in documents]
             graded = [f.result() for f in futures]
 
         relevant_docs = [doc for doc, is_rel, _reason in graded if is_rel]
@@ -417,7 +645,11 @@ class GraphNodes:
             len(documents),
             len(relevant_docs),
         )
-        return {"relevant_docs": relevant_docs, "trace": trace}
+        return {
+            "relevant_docs": relevant_docs,
+            "passed_count": len(relevant_docs),
+            "trace": trace,
+        }
 
     # ── rewrite_query ─────────────────────────────────────────────
 
@@ -439,7 +671,12 @@ class GraphNodes:
             logger.warning("rewrite_query LLM call failed: %s", exc)
             rewritten = query
 
-        logger.info("rewrite_query: %r -> %r (retry %d)", query, rewritten, retries)
+        logger.info(
+            "rewrite_query: %s -> %s (retry %d)",
+            query_fingerprint(query),
+            query_fingerprint(rewritten),
+            retries,
+        )
         return {
             "standalone_query": rewritten or query,
             "retries": retries,
@@ -463,7 +700,11 @@ class GraphNodes:
         client = get_web_client(self.settings)
         raw_results = client.search(query, k=self.settings.top_k_final)
         web_docs = web_results_to_documents(raw_results)
-        logger.info("web_search: %d results for query: %s", len(web_docs), query)
+        logger.info(
+            "web_search: %d results for query (%s)",
+            len(web_docs),
+            query_fingerprint(query),
+        )
         return {
             "web_results": web_docs,
             "used_web": bool(web_docs),
@@ -493,6 +734,7 @@ class GraphNodes:
             return {
                 "answer": NOT_FOUND_ANSWER,
                 "citations": [],
+                "cited_docs": [],
                 "confidence": 0.0,
                 "used_web": False,
                 "generation_retries": generation_retries,
@@ -503,34 +745,66 @@ class GraphNodes:
         context = _format_context(context_docs)
         llm = self._get_llm()
 
-        if strict:
-            system_prompt = GENERATE_STRICT_SYSTEM
-            user_template = GENERATE_STRICT_USER
+        is_tabular_retry = (
+            state.get("route") == "tabular"
+            and bool(context_docs)
+            and context_docs[0].metadata.get("source_type") == "tabular"
+        )
+        if is_tabular_retry:
+            tab_doc = context_docs[0]
+            sys_prompt = TABULAR_EXPLAIN_STRICT_SYSTEM if strict else TABULAR_EXPLAIN_SYSTEM
+            messages: list[BaseMessage] = [
+                SystemMessage(content=sys_prompt),
+                HumanMessage(
+                    content=TABULAR_EXPLAIN_USER.format(
+                        question=query,
+                        tables=str(tab_doc.metadata.get("table_name", "")),
+                        columns_used=str(tab_doc.metadata.get("columns_used", "")),
+                        sql=str(tab_doc.metadata.get("sql", "")),
+                        result_context=context,
+                    )
+                ),
+            ]
         else:
-            system_prompt = GENERATE_SYSTEM
-            user_template = GENERATE_USER
+            if strict:
+                system_prompt = GENERATE_STRICT_SYSTEM
+                user_template = GENERATE_STRICT_USER
+            else:
+                system_prompt = GENERATE_SYSTEM
+                user_template = GENERATE_USER
 
-        messages: list[BaseMessage] = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(
-                content=user_template.format(
-                    context=context,
-                    question=query,
-                )
-            ),
-        ]
+            messages = [
+                SystemMessage(content=system_prompt),
+                HumanMessage(
+                    content=user_template.format(
+                        context=context,
+                        question=query,
+                    )
+                ),
+            ]
         response = llm.invoke(messages)
-        answer_text = _response_text(response)
+        raw_answer = _response_text(response)
 
-        citations = _extract_citations(answer_text, context_docs)
-        if _system_refused(answer_text) or not citations:
+        answer_text, citations, ordered_cited_docs = _normalize_citations(raw_answer, context_docs)
+        if _system_refused(raw_answer) or not citations:
             answer_text = NOT_FOUND_ANSWER
             citations = []
+            ordered_cited_docs = []
             confidence = 0.0
             final_used_web = False
+        elif used_web:
+            confidence = min(0.65, round(0.45 + 0.1 * len(citations), 4))
+            final_used_web = True
+        elif is_tabular_retry:
+            confidence = round(0.85 if strict else 0.95, 4)
+            final_used_web = False
         else:
-            confidence = min(1.0, len(citations) / max(1, self.settings.top_k_final))
-            final_used_web = bool(used_web)
+            cite_coverage = min(1.0, len(citations) / max(1, min(len(context_docs), 2)))
+            confidence = 0.55 + 0.35 * cite_coverage
+            if strict:
+                confidence *= 0.85
+            confidence = round(min(1.0, confidence), 4)
+            final_used_web = False
 
         result = AnswerResult(
             question=original_question,
@@ -544,6 +818,7 @@ class GraphNodes:
         return {
             "answer": result.answer,
             "citations": result.citations,
+            "cited_docs": ordered_cited_docs,
             "confidence": result.confidence,
             "used_web": result.used_web,
             "generation_retries": generation_retries,
@@ -563,10 +838,9 @@ class GraphNodes:
             return {"verified": True, "strict_generation": False, "trace": trace}
 
         used_web = state.get("used_web", False)
-        context_docs = (
-            state.get("web_results", []) if used_web else state.get("relevant_docs", [])
-        )
-        context = _format_context(context_docs, wrap_untrusted=True)
+        context_docs = state.get("web_results", []) if used_web else state.get("relevant_docs", [])
+        verify_docs = state.get("cited_docs") or context_docs
+        context = _format_context(verify_docs, wrap_untrusted=True)
         messages: list[BaseMessage] = [
             SystemMessage(content=VERIFY_SYSTEM),
             HumanMessage(
@@ -583,7 +857,7 @@ class GraphNodes:
             VerifyResult,
             messages,
             fallback_field="grounded",
-            fallback_value=True,
+            fallback_value=False,
         )
         verified = result.grounded and result.addresses_question
         logger.info(
@@ -622,23 +896,197 @@ class GraphNodes:
         return {
             "answer": answer,
             "citations": [],
+            "cited_docs": [],
             "confidence": 1.0,
             "used_web": False,
             "trace": trace,
         }
 
-    # ── tabular_query stub ────────────────────────────────────────
+    # ── tabular_query ─────────────────────────────────────────────
 
     def tabular_query(self, state: GraphState) -> dict[str, Any]:
-        """Stub for tabular query node (full DuckDB impl in a later phase)."""
+        """Answer a question over CSV/XLSX tables using read-only DuckDB SQL."""
         query = state.get("standalone_query") or state.get("question", "")
+        doc_filter = state.get("doc_filter") or None
         trace = [*state.get("trace", []), "tabular_query"]
-        logger.info("tabular_query stub called for question: %s", query)
+
+        engine = self._get_tabular_session(doc_ids=doc_filter)
+        if not engine.has_tables():
+            logger.info("tabular_query: no tabular sheets registered")
+            return {
+                "relevant_docs": [],
+                "retrieved_count": 0,
+                "passed_count": 0,
+                "answer": NOT_FOUND_ANSWER,
+                "citations": [],
+                "confidence": 0.0,
+                "used_web": False,
+                "trace": trace,
+            }
+
+        schemas_text = engine.format_schemas_for_prompt(wrap_untrusted=True)
+        llm = self._get_llm()
+        max_rows = self.settings.tabular_max_rows
+        max_retries = self.settings.tabular_max_retries
+
+        exec_result: TabularExecutionResult | None = None
+        sql_plan = TabularSQLQuery()
+        error_section = ""
+        sql_retries = 0
+
+        for attempt in range(max_retries + 1):
+            sql_retries = attempt
+            sql_messages: list[BaseMessage] = [
+                SystemMessage(content=TABULAR_SQL_SYSTEM.format(max_rows=max_rows)),
+                HumanMessage(
+                    content=TABULAR_SQL_USER.format(
+                        schemas=schemas_text,
+                        question=query,
+                        error_section=error_section,
+                    )
+                ),
+            ]
+            sql_plan = _invoke_structured(llm, TabularSQLQuery, sql_messages)
+            if not sql_plan.answerable or not sql_plan.sql.strip():
+                logger.info(
+                    "tabular_query: marked unanswerable (%s)",
+                    sql_plan.reason or "no SQL",
+                )
+                return {
+                    "relevant_docs": [],
+                    "answer": NOT_FOUND_ANSWER,
+                    "citations": [],
+                    "cited_docs": [],
+                    "confidence": 0.0,
+                    "retries": state.get("retries", 0) + sql_retries,
+                    "used_web": False,
+                    "trace": trace,
+                }
+
+            try:
+                exec_result = engine.execute_query(sql_plan.sql)
+                break
+            except TabularError as exc:
+                logger.warning(
+                    "tabular_query SQL attempt %d failed (%s): %s",
+                    attempt + 1,
+                    type(exc).__name__,
+                    exc,
+                )
+                if attempt >= max_retries:
+                    return {
+                        "relevant_docs": [],
+                        "answer": NOT_FOUND_ANSWER,
+                        "citations": [],
+                        "cited_docs": [],
+                        "confidence": 0.0,
+                        "retries": state.get("retries", 0) + sql_retries,
+                        "used_web": False,
+                        "trace": trace,
+                    }
+                error_section = TABULAR_SQL_ERROR_SECTION.format(
+                    previous_sql=sql_plan.sql,
+                    error=str(exc),
+                    max_rows=max_rows,
+                )
+
+        if exec_result is None or exec_result.row_count == 0:
+            return {
+                "relevant_docs": [],
+                "answer": NOT_FOUND_ANSWER,
+                "citations": [],
+                "cited_docs": [],
+                "confidence": 0.0,
+                "retries": state.get("retries", 0) + sql_retries,
+                "used_web": False,
+                "trace": trace,
+            }
+
+        # Null-only aggregate (e.g., SUM/AVG on zero matching rows) means not found
+        if exec_result.row_count == 1 and all(v is None for v in exec_result.rows[0].values()):
+            return {
+                "relevant_docs": [],
+                "answer": NOT_FOUND_ANSWER,
+                "citations": [],
+                "cited_docs": [],
+                "confidence": 0.0,
+                "retries": state.get("retries", 0) + sql_retries,
+                "used_web": False,
+                "trace": trace,
+            }
+
+        tables_used = exec_result.tables_used or sql_plan.tables_used
+        columns_used = sql_plan.columns_used or exec_result.columns
+        table_label = ", ".join(tables_used)
+        cols_label = ", ".join(columns_used)
+        source_file = (
+            ", ".join(exec_result.source_files) if exec_result.source_files else table_label
+        )
+        sheet_label = ", ".join(exec_result.sheet_names) if exec_result.sheet_names else table_label
+        result_table_text = exec_result.format_as_table()
+        doc_content = (
+            f"Table: {table_label} | Columns: {cols_label} | SQL: {exec_result.sql}\n"
+            f"Results:\n{result_table_text}"
+        )
+
+        result_doc = Document(
+            page_content=doc_content,
+            metadata={
+                "source_type": "tabular",
+                "file_name": source_file,
+                "sheet": sheet_label,
+                "table_name": table_label,
+                "columns_used": cols_label,
+                "sql": exec_result.sql,
+            },
+        )
+        wrapped_context = _format_context([result_doc], wrap_untrusted=True)
+
+        explain_messages: list[BaseMessage] = [
+            SystemMessage(content=TABULAR_EXPLAIN_SYSTEM),
+            HumanMessage(
+                content=TABULAR_EXPLAIN_USER.format(
+                    question=query,
+                    tables=table_label,
+                    columns_used=cols_label,
+                    sql=exec_result.sql,
+                    result_context=wrapped_context,
+                )
+            ),
+        ]
+        response = llm.invoke(explain_messages)
+        raw_answer = _response_text(response).strip()
+        answer_text, citations, ordered_cited_docs = _normalize_citations(raw_answer, [result_doc])
+
+        if _system_refused(raw_answer) or not answer_text or not citations:
+            return {
+                "relevant_docs": [],
+                "answer": NOT_FOUND_ANSWER,
+                "citations": [],
+                "cited_docs": [],
+                "confidence": 0.0,
+                "retries": state.get("retries", 0) + sql_retries,
+                "used_web": False,
+                "trace": trace,
+            }
+
+        if exec_result.row_count >= max_rows:
+            confidence = 0.75
+        elif sql_retries > 0:
+            confidence = 0.85
+        else:
+            confidence = 0.95
+
         return {
-            "relevant_docs": [],
-            "answer": NOT_FOUND_ANSWER,
-            "citations": [],
-            "confidence": 0.0,
+            "relevant_docs": [result_doc],
+            "retrieved_count": exec_result.row_count,
+            "passed_count": exec_result.row_count,
+            "answer": answer_text,
+            "citations": citations,
+            "cited_docs": ordered_cited_docs,
+            "confidence": confidence,
+            "retries": state.get("retries", 0) + sql_retries,
+            "used_web": False,
             "trace": trace,
         }
 
@@ -659,6 +1107,7 @@ class GraphNodes:
         return {
             "answer": result.answer,
             "citations": result.citations,
+            "cited_docs": [],
             "confidence": result.confidence,
             "trace": trace,
         }

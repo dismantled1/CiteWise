@@ -54,9 +54,7 @@ class FakeLLM(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
-        return ChatResult(
-            generations=[ChatGeneration(message=AIMessage(content=self.answer_text))]
-        )
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.answer_text))])
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
         flags = self.relevant_flags
@@ -69,9 +67,7 @@ class FakeLLM(BaseChatModel):
                 if schema is RouteDecision:
                     return RouteDecision(route="documents")
                 if schema is VerifyResult:
-                    return VerifyResult(
-                        grounded=True, addresses_question=True, reason="ok"
-                    )
+                    return VerifyResult(grounded=True, addresses_question=True, reason="ok")
                 idx = parent._grade_idx
                 flag = flags[idx % len(flags)] if flags else True
                 parent._grade_idx += 1
@@ -130,17 +126,13 @@ class TestRoutingLogic:
             ],
             "retries": 0,
         }
-        settings = Settings(
-            min_relevant_docs=2, max_retrieval_retries=2, web_fallback_enabled=True
-        )
+        settings = Settings(min_relevant_docs=2, max_retrieval_retries=2, web_fallback_enabled=True)
         target = route_after_grading(state, settings=settings)
         assert target == "generate"
 
     def test_routes_to_rewrite_when_insufficient_and_retries_remain(self) -> None:
         state: GraphState = {"relevant_docs": [Document(page_content="doc1")], "retries": 0}
-        settings = Settings(
-            min_relevant_docs=2, max_retrieval_retries=2, web_fallback_enabled=True
-        )
+        settings = Settings(min_relevant_docs=2, max_retrieval_retries=2, web_fallback_enabled=True)
         target = route_after_grading(state, settings=settings)
         assert target == "rewrite_query"
 
@@ -162,9 +154,7 @@ class TestRoutingLogic:
 
     def test_routes_to_web_search_when_retries_exhausted_and_web_on(self) -> None:
         state: GraphState = {"relevant_docs": [], "retries": 2}
-        settings = Settings(
-            min_relevant_docs=1, max_retrieval_retries=2, web_fallback_enabled=True
-        )
+        settings = Settings(min_relevant_docs=1, max_retrieval_retries=2, web_fallback_enabled=True)
         target = route_after_grading(state, settings=settings)
         assert target == "web_search"
 
@@ -176,7 +166,7 @@ class TestNodeFunctions:
     """Test individual node functions in GraphNodes."""
 
     def test_retrieve_node(self, populated_store: ChromaStore) -> None:
-        settings = Settings(top_k_candidates=2)
+        settings = Settings(top_k_candidates=2, use_reranker=False)
         nodes = GraphNodes(chroma_store=populated_store, settings=settings)
         state: GraphState = {"question": "planet Sun", "trace": []}
 
@@ -227,9 +217,7 @@ class TestNodeFunctions:
         assert update["confidence"] > 0.0
         assert update["trace"] == ["retrieve", "grade_documents", "generate"]
 
-    def test_generate_node_refusal_returns_not_found(
-        self, sample_docs: list[Document]
-    ) -> None:
+    def test_generate_node_refusal_returns_not_found(self, sample_docs: list[Document]) -> None:
         fake_llm = FakeLLM(
             answer_text="I could not find the answer in the provided documents.",
         )
@@ -274,7 +262,7 @@ class TestCompiledGraph:
             answer_text="Mercury is closest [1].",
         )
         settings = Settings(
-            min_relevant_docs=2, top_k_candidates=2, max_retrieval_retries=0
+            min_relevant_docs=2, top_k_candidates=2, max_retrieval_retries=0, use_reranker=False
         )
 
         conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -308,6 +296,7 @@ class TestCompiledGraph:
             top_k_candidates=2,
             max_retrieval_retries=0,
             web_fallback_enabled=False,
+            use_reranker=False,
         )
 
         conn = sqlite3.connect(":memory:", check_same_thread=False)
@@ -328,11 +317,9 @@ class TestCompiledGraph:
         assert "not_found" in res.trace
         conn.close()
 
-    def test_thread_persistence_in_checkpointer(
-        self, populated_store: ChromaStore
-    ) -> None:
+    def test_thread_persistence_in_checkpointer(self, populated_store: ChromaStore) -> None:
         fake_llm = FakeLLM(relevant_flags=[True, True])
-        settings = Settings(min_relevant_docs=1, max_retrieval_retries=0)
+        settings = Settings(min_relevant_docs=1, max_retrieval_retries=0, use_reranker=False)
 
         conn = sqlite3.connect(":memory:", check_same_thread=False)
         saver = SqliteSaver(conn)
@@ -389,7 +376,7 @@ class TestCompiledGraph:
             answer_text="Jupiter is the largest planet [1].",
         )
         settings = Settings(
-            min_relevant_docs=1, top_k_candidates=5, max_retrieval_retries=0
+            min_relevant_docs=1, top_k_candidates=5, max_retrieval_retries=0, use_reranker=False
         )
 
         conn = sqlite3.connect(":memory:", check_same_thread=False)

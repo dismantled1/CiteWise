@@ -81,8 +81,8 @@ def _base_metadata(path: Path, file_type: str) -> dict[str, str]:
 # ───────────────────────── PDF ────────────────────────────────────
 
 
-def _load_pdf(path: Path) -> list[Document]:
-    """Load a PDF with PyMuPDF, one Document per page."""
+def _load_pdf(path: Path, *, max_pages: int = 500) -> list[Document]:
+    """Load a PDF with PyMuPDF, one Document per page (capped at *max_pages*)."""
     try:
         doc = pymupdf.open(str(path))  # type: ignore[no-untyped-call]
     except Exception as exc:
@@ -91,6 +91,10 @@ def _load_pdf(path: Path) -> list[Document]:
     if doc.page_count == 0:
         doc.close()  # type: ignore[no-untyped-call]
         raise EmptyFileError(path)
+    if doc.page_count > max_pages:
+        count = doc.page_count
+        doc.close()  # type: ignore[no-untyped-call]
+        raise CorruptFileError(path, f"PDF exceeds maximum allowed pages ({count} > {max_pages}).")
 
     documents: list[Document] = []
     for page_num in range(doc.page_count):
@@ -114,8 +118,13 @@ def _load_pdf(path: Path) -> list[Document]:
 
 def _load_docx(path: Path) -> list[Document]:
     """Load a DOCX preserving heading hierarchy as section_title."""
+    from citewise.ingestion.uploads import InvalidUploadError, validate_zip_archive
+
     try:
+        validate_zip_archive(path, required_member="word/document.xml")
         doc = DocxDocument(str(path))
+    except InvalidUploadError as exc:
+        raise CorruptFileError(path, str(exc)) from exc
     except Exception as exc:
         raise CorruptFileError(path, str(exc)) from exc
 
@@ -220,23 +229,30 @@ def _tabular_descriptor(
     return Document(page_content=content, metadata=meta)
 
 
-def _load_csv(path: Path) -> list[Document]:
-    """Load a CSV as a descriptor Document."""
+def _load_csv(path: Path, *, max_rows: int = 200_000) -> list[Document]:
+    """Load a CSV as a descriptor Document (capped at *max_rows*)."""
     try:
-        df = pd.read_csv(path)
+        df = pd.read_csv(path, nrows=max_rows + 1)
     except Exception as exc:
         raise CorruptFileError(path, str(exc)) from exc
 
     if df.empty:
         raise EmptyFileError(path)
+    if len(df) > max_rows:
+        raise CorruptFileError(path, f"CSV exceeds maximum allowed rows ({max_rows}).")
 
     return [_tabular_descriptor(df, path.stem, path, "csv")]
 
 
-def _load_xlsx(path: Path) -> list[Document]:
-    """Load each sheet of an XLSX as a descriptor Document."""
+def _load_xlsx(path: Path, *, max_rows: int = 200_000) -> list[Document]:
+    """Load each sheet of an XLSX as a descriptor Document with zip-bomb guard."""
+    from citewise.ingestion.uploads import InvalidUploadError, validate_zip_archive
+
     try:
-        sheets = pd.read_excel(path, sheet_name=None, engine="openpyxl")
+        validate_zip_archive(path, required_member="xl/workbook.xml")
+        sheets = pd.read_excel(path, sheet_name=None, engine="openpyxl", nrows=max_rows + 1)
+    except InvalidUploadError as exc:
+        raise CorruptFileError(path, str(exc)) from exc
     except Exception as exc:
         raise CorruptFileError(path, str(exc)) from exc
 
@@ -248,9 +264,11 @@ def _load_xlsx(path: Path) -> list[Document]:
         if df.empty:
             logger.warning("Skipping empty sheet '%s' in '%s'", sheet_name, path.name)
             continue
-        documents.append(
-            _tabular_descriptor(df, str(sheet_name), path, "xlsx")
-        )
+        if len(df) > max_rows:
+            raise CorruptFileError(
+                path, f"Sheet '{sheet_name}' exceeds maximum allowed rows ({max_rows})."
+            )
+        documents.append(_tabular_descriptor(df, str(sheet_name), path, "xlsx"))
 
     if not documents:
         raise EmptyFileError(path)
@@ -271,13 +289,15 @@ _EXTENSION_TO_LOADER = {
 }
 
 
-def load_file(path: str | Path) -> list[Document]:
+def load_file(path: str | Path, *, max_bytes: int | None = None) -> list[Document]:
     """Load a file and return LangChain Documents with CiteWise metadata.
 
     Parameters
     ----------
     path:
         Path to a PDF, DOCX, TXT, CSV or XLSX file.
+    max_bytes:
+        Optional maximum file size cap in bytes (defaults to ``settings.max_upload_size_mb``).
 
     Returns
     -------
@@ -293,20 +313,34 @@ def load_file(path: str | Path) -> list[Document]:
     EmptyFileError
         If the file has no content.
     CorruptFileError
-        If the file cannot be parsed.
+        If the file cannot be parsed or exceeds safety limits.
     """
+    from citewise.config import get_settings
+
+    settings = get_settings()
     path = Path(path)
 
     if not path.exists():
         raise FileNotFoundError(f"File not found: '{path}'")
 
-    if path.stat().st_size == 0:
+    file_size = path.stat().st_size
+    if file_size == 0:
         raise EmptyFileError(path)
 
+    size_limit = max_bytes if max_bytes is not None else settings.max_upload_size_mb * 1024 * 1024
+    if file_size > size_limit:
+        limit_mb = max(1, size_limit // (1024 * 1024))
+        raise CorruptFileError(path, f"File exceeds maximum allowed size of {limit_mb} MB.")
+
     ext = path.suffix.lower()
-    loader = _EXTENSION_TO_LOADER.get(ext)
-    if loader is None:
+    if ext not in _EXTENSION_TO_LOADER:
         raise UnsupportedFileTypeError(path)
 
     logger.info("Loading %s file: %s", ext.upper(), path.name)
-    return loader(path)
+    if ext == ".pdf":
+        return _load_pdf(path, max_pages=settings.max_pdf_pages)
+    if ext == ".csv":
+        return _load_csv(path, max_rows=settings.max_tabular_rows_load)
+    if ext == ".xlsx":
+        return _load_xlsx(path, max_rows=settings.max_tabular_rows_load)
+    return _EXTENSION_TO_LOADER[ext](path)

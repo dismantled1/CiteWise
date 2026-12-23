@@ -26,6 +26,8 @@ tests/, data/{uploads, chroma, samples, eval}, docs/, scripts/
 
 `CHUNK_SIZE=900`, `CHUNK_OVERLAP=120`, `TOP_K_CANDIDATES=25`, `TOP_K_FINAL=5`, `MIN_RELEVANT_DOCS=2`, `MAX_RETRIEVAL_RETRIES=2`, `MAX_GENERATION_RETRIES=2`, `WEB_FALLBACK_ENABLED=true`, `RERANK_MIN_SCORE` (tuned later).
 
+Note: `WEB_FALLBACK_ENABLED=true` is the API/CLI default; the Streamlit UI sidebar toggle intentionally defaults to off (`false`) per session until enabled by the user.
+
 ## LangGraph state
 
 `question`, `chat_history`, `standalone_query`, `route` (documents | tabular | chitchat), `documents`, `relevant_docs`, `web_results`, `used_web`, `answer`, `citations`, `confidence`, `retries`, `trace` (list of node names run).

@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-tests:
+    name: Lint, Typecheck, Tests & Offline Eval
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install CiteWise with dev and eval extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,eval]"
+
+      - name: Run Ruff lint
+        run: ruff check src/ app/ tests/ scripts/
+
+      - name: Run Ruff format check
+        run: ruff format --check src/ app/ tests/
+
+      - name: Run MyPy typecheck
+        run: |
+          mypy src/citewise/
+          mypy app/
+
+      - name: Run Pytest suite
+        env:
+          GOOGLE_API_KEY: ""
+          OPENAI_API_KEY: ""
+          ANTHROPIC_API_KEY: ""
+          TAVILY_API_KEY: ""
+        run: pytest tests/ -q
+
+      - name: Run offline evaluation smoke test (no API keys)
+        env:
+          GOOGLE_API_KEY: ""
+          OPENAI_API_KEY: ""
+          ANTHROPIC_API_KEY: ""
+          TAVILY_API_KEY: ""
+          USE_RERANKER: "false"
+        run: |
+          python -m citewise.evaluation.run_eval \
+            --target compare \
+            --dry-run \
+            --embeddings fake \
+            --no-ragas \
+            --output-dir /tmp/citewise-eval-smoke

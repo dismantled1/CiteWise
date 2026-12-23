@@ -132,10 +132,7 @@ class TestIndexer:
         self.indexer.index_file(txt)
 
         # Modify the file so the hash changes
-        new_content = (
-            "Completely new content for re-indexing test.\n\n"
-            "Second paragraph here."
-        )
+        new_content = "Completely new content for re-indexing test.\n\nSecond paragraph here."
         txt.write_text(new_content, encoding="utf-8")
 
         count2 = self.indexer.index_file(txt)
@@ -189,3 +186,78 @@ class TestIndexer:
         # sample.txt contains known content — should find something or not
         # At least verify no crash
         assert isinstance(results, list)
+
+    def test_bm25_failure_rolls_back_chroma_and_preserves_display_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """BM25 replace failure restores prior Chroma records and keeps stores consistent."""
+        txt = self.samples / "rollback_doc.txt"
+        txt.write_text("Original stable content.", encoding="utf-8")
+        count1 = self.indexer.index_file(txt, display_name="original_report.txt")
+        doc_id = _make_doc_id(txt.resolve())
+        rec1 = self.registry.get(doc_id)
+        assert rec1 is not None and rec1.display_name == "original_report.txt"
+        assert self.chroma.count() == count1
+        assert self.bm25.count() == count1
+
+        # Modify file to produce different content/chunks, then fail BM25 save
+        txt.write_text(
+            "Updated paragraph one.\n\nUpdated paragraph two with extra words.",
+            encoding="utf-8",
+        )
+
+        def _fail_save() -> None:
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(self.bm25, "_save", _fail_save)
+        with pytest.raises(OSError, match="simulated disk full"):
+            self.indexer.index_file(txt, force=True)
+
+        assert self.chroma.count() == count1
+        assert self.bm25.count() == count1
+        restored = self.chroma.get_chunk_records_by_doc_id(doc_id)
+        assert "Original stable content." in restored["documents"][0]
+        assert self.bm25.search("Original stable", k=1)[0][0].page_content.startswith(
+            "Original stable"
+        )
+
+        # Re-indexing with no display_name preserves previously stored display_name
+        monkeypatch.undo()
+        count2 = self.indexer.index_file(txt, force=True)
+        assert count2 >= 1
+        rec2 = self.registry.get(doc_id)
+        assert rec2 is not None and rec2.display_name == "original_report.txt"
+
+    def test_preloaded_docs_avoids_reload_and_rebinds_metadata(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        """Passing preloaded_docs skips load_file and rewrites temp metadata to dest path."""
+        import citewise.ingestion.indexer as indexer_mod
+        from citewise.ingestion.loaders import load_file
+
+        csv_tmp = tmp_path / "planets_tmp.csv"
+        csv_tmp.write_bytes((self.samples / "planets.csv").read_bytes())
+        preloaded = load_file(csv_tmp)
+        dest_csv = self.samples / "planets_abcd1234.csv"
+        dest_csv.write_bytes(csv_tmp.read_bytes())
+
+        def _must_not_call(_path: object) -> list[object]:
+            raise AssertionError("load_file should not be called when preloaded_docs is provided")
+
+        monkeypatch.setattr(indexer_mod, "load_file", _must_not_call)
+        count = self.indexer.index_file(
+            dest_csv,
+            preloaded_docs=preloaded,
+            display_name="planets.csv",
+        )
+        assert count == 1
+        doc_id = _make_doc_id(dest_csv.resolve())
+        rec = self.registry.get(doc_id)
+        assert rec is not None and rec.display_name == "planets.csv"
+        snap = self.chroma.get_chunk_records_by_doc_id(doc_id)
+        meta = snap["metadatas"][0]
+        assert meta["doc_id"] == doc_id
+        assert meta["file_name"] == "planets_abcd1234.csv"
+        assert meta["source_path"] == str(dest_csv.resolve())
+        assert meta["tabular_path"] == str(dest_csv.resolve())
+        assert meta["sheet"] == "planets_abcd1234"

@@ -1,0 +1,97 @@
+name: citewise
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        EMBEDDING_MODEL: ${OFFLINE_EVAL_EMBEDDING_MODEL:-all-MiniLM-L6-v2}
+        RERANKER_MODEL: ${RERANKER_MODEL_NAME:-cross-encoder/ms-marco-MiniLM-L-6-v2}
+        PRELOAD_MODELS: ${PRELOAD_MODELS:-true}
+    image: citewise:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_MODE: api
+      HOST: 0.0.0.0
+      PORT: "8000"
+      CHROMA_DIR: /app/data/chroma
+      SQLITE_DB_PATH: /app/data/sqlite/citewise.db
+      BM25_INDEX_PATH: /app/data/sqlite/bm25_index.pkl
+      UPLOAD_DIR: /app/data/uploads
+    ports:
+      - "8000:8000"
+    volumes:
+      - citewise_chroma:/app/data/chroma
+      - citewise_sqlite:/app/data/sqlite
+      - citewise_uploads:/app/data/uploads
+      - citewise_eval_results:/app/data/eval/results
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
+    read_only: false
+    security_opt:
+      - no-new-privileges:true
+
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        EMBEDDING_MODEL: ${OFFLINE_EVAL_EMBEDDING_MODEL:-all-MiniLM-L6-v2}
+        RERANKER_MODEL: ${RERANKER_MODEL_NAME:-cross-encoder/ms-marco-MiniLM-L-6-v2}
+        PRELOAD_MODELS: ${PRELOAD_MODELS:-true}
+    image: citewise:local
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      APP_MODE: ui
+      HOST: 0.0.0.0
+      PORT: "8501"
+      # Delegate writes/QA/feedback to FastAPI so only one process writes Chroma/BM25.
+      API_URL: http://api:8000
+      CHROMA_DIR: /app/data/chroma
+      SQLITE_DB_PATH: /app/data/sqlite/citewise.db
+      BM25_INDEX_PATH: /app/data/sqlite/bm25_index.pkl
+      UPLOAD_DIR: /app/data/uploads
+    ports:
+      - "8501:8501"
+    volumes:
+      # Shared SQLite & eval results let the Evaluation dashboard page inspect feedback/runs.
+      - citewise_sqlite:/app/data/sqlite
+      - citewise_eval_results:/app/data/eval/results
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  citewise_chroma:
+  citewise_sqlite:
+  citewise_uploads:
+  citewise_eval_results:

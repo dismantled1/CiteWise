@@ -28,6 +28,11 @@ def test_settings_load() -> None:
     assert s.max_generation_retries == 2
     assert s.web_fallback_enabled is True
     assert s.rerank_min_score is None
+    assert s.local_rerank_min_score == -6.33
+    assert s.effective_rerank_min_score == -6.33
+    assert s.use_hybrid is True
+    assert s.use_reranker is True
+    assert s.use_parent_child is True
     assert s.llm_provider == "google"
     assert s.embedding_provider == "google"
 

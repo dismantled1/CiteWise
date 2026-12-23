@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import uuid
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,12 +35,17 @@ from citewise.graph.edges import (
 )
 from citewise.graph.nodes import GraphNodes
 from citewise.graph.state import GraphState
+from citewise.observability import build_tracing_callbacks
 from citewise.schemas import AnswerResult
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
     from langgraph.graph.state import CompiledStateGraph
 
+    from citewise.ingestion.registry import DocumentRegistry
+    from citewise.retrieval.bm25 import BM25Index
+    from citewise.retrieval.reranker import BaseReranker
+    from citewise.retrieval.tabular import TabularEngine
     from citewise.retrieval.vector_store import ChromaStore
 
 logger = logging.getLogger(__name__)
@@ -62,6 +68,10 @@ def build_graph(
     fast_llm: BaseChatModel | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     settings: Settings | None = None,
+    bm25_index: BM25Index | None = None,
+    reranker: BaseReranker | None = None,
+    tabular_engine: TabularEngine | None = None,
+    registry: DocumentRegistry | None = None,
 ) -> CompiledStateGraph[GraphState, None, GraphState, GraphState]:
     """Build and compile the CiteWise LangGraph workflow.
 
@@ -89,6 +99,10 @@ def build_graph(
         llm=llm,
         fast_llm=fast_llm,
         settings=s,
+        bm25_index=bm25_index,
+        reranker=reranker,
+        tabular_engine=tabular_engine,
+        registry=registry,
     )
 
     # Routing functions bound to settings
@@ -172,6 +186,81 @@ def build_graph(
     return app
 
 
+def build_initial_state(
+    question: str,
+    chat_history: list[tuple[str, str]] | None = None,
+    doc_filter: list[str] | None = None,
+) -> GraphState:
+    """Create initial GraphState for a single user turn."""
+    return {
+        "question": question,
+        "chat_history": chat_history or [],
+        "standalone_query": "",
+        "route": "",
+        "doc_filter": doc_filter or [],
+        "documents": [],
+        "relevant_docs": [],
+        "retrieved_count": 0,
+        "passed_count": 0,
+        "rerank_top_score": None,
+        "web_results": [],
+        "used_web": False,
+        "answer": "",
+        "citations": [],
+        "cited_docs": [],
+        "confidence": 0.0,
+        "strict_generation": False,
+        "retries": 0,
+        "generation_retries": 0,
+        "verified": False,
+        "trace": [],
+    }
+
+
+def answer_from_state(question: str, final_state: Mapping[str, Any]) -> AnswerResult:
+    """Convert a completed GraphState dictionary into an AnswerResult."""
+    return AnswerResult(
+        question=question,
+        answer=str(final_state.get("answer", "")),
+        citations=list(final_state.get("citations", [])),
+        confidence=float(final_state.get("confidence", 0.0)),
+        used_web=bool(final_state.get("used_web", False)),
+        trace=list(final_state.get("trace", [])),
+        route=str(final_state.get("route", "")),
+        retrieved_count=int(final_state.get("retrieved_count", 0)),
+        passed_count=int(final_state.get("passed_count", 0)),
+        retries=int(final_state.get("retries", 0)),
+        generation_retries=int(final_state.get("generation_retries", 0)),
+    )
+
+
+_MAX_RESTORED_HISTORY_TURNS = 20
+
+
+def _restore_thread_history(
+    compiled_app: CompiledStateGraph[GraphState, None, GraphState, GraphState],
+    config: RunnableConfig,
+) -> list[tuple[str, str]]:
+    """Recover prior ``(question, answer)`` turns from checkpointer state."""
+    try:
+        snapshot = compiled_app.get_state(config)
+    except Exception:
+        return []
+    values = getattr(snapshot, "values", None)
+    if not isinstance(values, Mapping):
+        return []
+    history = [
+        (str(pair[0]), str(pair[1]))
+        for pair in (values.get("chat_history") or [])
+        if isinstance(pair, (list, tuple)) and len(pair) == 2
+    ]
+    prev_q = str(values.get("question") or "").strip()
+    prev_a = str(values.get("answer") or "").strip()
+    if prev_q and prev_a and (not history or history[-1] != (prev_q, prev_a)):
+        history.append((prev_q, prev_a))
+    return history[-_MAX_RESTORED_HISTORY_TURNS:]
+
+
 def graph_answer(
     question: str,
     chat_history: list[tuple[str, str]] | None = None,
@@ -182,35 +271,13 @@ def graph_answer(
     fast_llm: BaseChatModel | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     settings: Settings | None = None,
+    bm25_index: BM25Index | None = None,
+    reranker: BaseReranker | None = None,
+    tabular_engine: TabularEngine | None = None,
+    registry: DocumentRegistry | None = None,
+    doc_filter: list[str] | None = None,
 ) -> AnswerResult:
-    """Run the workflow end to end and return an AnswerResult.
-
-    Parameters
-    ----------
-    question:
-        The question to answer.
-    chat_history:
-        Optional list of (human, assistant) turn pairs for follow-up condensation.
-    thread_id:
-        Conversation thread ID for checkpointing; generated if None.
-    app:
-        CompiledStateGraph instance; built if None.
-    chroma_store:
-        ChromaStore for retrieval if building a new graph.
-    llm:
-        BaseChatModel for generation if building a new graph.
-    fast_llm:
-        Fast BaseChatModel for routing/grading if building a new graph.
-    checkpointer:
-        Checkpointer if building a new graph.
-    settings:
-        Settings override.
-
-    Returns
-    -------
-    AnswerResult
-        The grounded answer with citations and trace.
-    """
+    """Run the workflow end to end and return an AnswerResult."""
     s = settings or get_settings()
     compiled_app = app or build_graph(
         chroma_store=chroma_store,
@@ -218,37 +285,69 @@ def graph_answer(
         fast_llm=fast_llm,
         checkpointer=checkpointer,
         settings=s,
+        bm25_index=bm25_index,
+        reranker=reranker,
+        tabular_engine=tabular_engine,
+        registry=registry,
     )
 
     tid = thread_id or uuid.uuid4().hex
-    config: RunnableConfig = {"configurable": {"thread_id": tid}}
-
-    initial_state: GraphState = {
-        "question": question,
-        "chat_history": chat_history or [],
-        "standalone_query": "",
-        "route": "",
-        "documents": [],
-        "relevant_docs": [],
-        "web_results": [],
-        "used_web": False,
-        "answer": "",
-        "citations": [],
-        "confidence": 0.0,
-        "strict_generation": False,
-        "retries": 0,
-        "generation_retries": 0,
-        "verified": False,
-        "trace": [],
+    callbacks, _telemetry = build_tracing_callbacks(s)
+    config: RunnableConfig = {
+        "configurable": {"thread_id": tid},
+        "recursion_limit": s.graph_recursion_limit,
+        "callbacks": callbacks,
     }
-
-    final_state = compiled_app.invoke(initial_state, config=config)
-
-    return AnswerResult(
-        question=question,
-        answer=final_state.get("answer", ""),
-        citations=final_state.get("citations", []),
-        confidence=final_state.get("confidence", 0.0),
-        used_web=final_state.get("used_web", False),
-        trace=final_state.get("trace", []),
+    effective_history = (
+        chat_history
+        if chat_history is not None
+        else (_restore_thread_history(compiled_app, config) if thread_id else [])
     )
+    initial_state = build_initial_state(
+        question,
+        chat_history=effective_history,
+        doc_filter=doc_filter,
+    )
+    final_state = compiled_app.invoke(initial_state, config=config)
+    return answer_from_state(question, final_state)
+
+
+def stream_graph_events(
+    question: str,
+    *,
+    app: CompiledStateGraph[GraphState, None, GraphState, GraphState],
+    chat_history: list[tuple[str, str]] | None = None,
+    thread_id: str | None = None,
+    doc_filter: list[str] | None = None,
+    settings: Settings | None = None,
+) -> Iterator[tuple[str, Any]]:
+    """Stream ``(event_type, payload)`` pairs from compiled graph execution.
+
+    Yields ``("node", node_name)`` after each node finishes, followed by
+    ``("result", AnswerResult)`` once the full graph terminates.
+    """
+    s = settings or get_settings()
+    tid = thread_id or uuid.uuid4().hex
+    callbacks, _telemetry = build_tracing_callbacks(s)
+    config: RunnableConfig = {
+        "configurable": {"thread_id": tid},
+        "recursion_limit": s.graph_recursion_limit,
+        "callbacks": callbacks,
+    }
+    effective_history = (
+        chat_history
+        if chat_history is not None
+        else (_restore_thread_history(app, config) if thread_id else [])
+    )
+    initial_state = build_initial_state(
+        question,
+        chat_history=effective_history,
+        doc_filter=doc_filter,
+    )
+    for chunk in app.stream(initial_state, config=config, stream_mode="updates"):
+        if isinstance(chunk, dict):
+            for node_name in chunk:
+                yield ("node", str(node_name))
+
+    snapshot = app.get_state(config)
+    yield ("result", answer_from_state(question, snapshot.values))

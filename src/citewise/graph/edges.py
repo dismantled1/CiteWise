@@ -76,6 +76,15 @@ def route_after_grading(
     s = settings or get_settings()
     relevant_docs = state.get("relevant_docs", [])
     retries = state.get("retries", 0)
+    rerank_top_score = state.get("rerank_top_score")
+    min_score = s.effective_rerank_min_score
+
+    if min_score is not None and rerank_top_score is not None and rerank_top_score < min_score:
+        if retries < s.max_retrieval_retries:
+            return "rewrite_query"
+        if s.web_fallback_enabled:
+            return "web_search"
+        return "not_found"
 
     if len(relevant_docs) >= s.min_relevant_docs:
         return "generate"

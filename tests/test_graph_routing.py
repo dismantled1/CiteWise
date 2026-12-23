@@ -102,9 +102,7 @@ class FakeLLMExtended(BaseChatModel):
     ) -> ChatResult:
         self.recorded_prompts.append(messages)
         text = self.generate_outputs.pop(0) if self.generate_outputs else self.answer_text
-        return ChatResult(
-            generations=[ChatGeneration(message=AIMessage(content=text))]
-        )
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
         if self.structured_outputs:
@@ -438,9 +436,7 @@ class TestVerifyAnswer:
 
     def test_grounded_answer_passes(self):
         fake_llm = FakeLLMExtended(
-            structured_outputs=[
-                VerifyResult(grounded=True, addresses_question=True, reason="good")
-            ]
+            structured_outputs=[VerifyResult(grounded=True, addresses_question=True, reason="good")]
         )
         nodes = GraphNodes(llm=fake_llm)
         doc = Document(page_content="Mars has two moons.", metadata={"file_name": "f.txt"})
@@ -544,9 +540,7 @@ class TestFullWorkflowRouting:
             settings=settings,
         )
 
-    def test_in_document_question_end_to_end(
-        self, populated_store, memory_checkpointer
-    ):
+    def test_in_document_question_end_to_end(self, populated_store, memory_checkpointer):
         """Documents route, enough relevant docs, verify passes -> END."""
         llm = FakeLLMExtended(
             structured_outputs=[
@@ -558,11 +552,9 @@ class TestFullWorkflowRouting:
             answer_text="Mars is the fourth planet [1].",
         )
         settings = Settings(
-            min_relevant_docs=1, top_k_candidates=2, max_retrieval_retries=0
+            min_relevant_docs=1, top_k_candidates=2, max_retrieval_retries=0, use_reranker=False
         )
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("Tell me about Mars", app=app, settings=settings)
         assert "Mars" in res.answer
         assert len(res.citations) == 1
@@ -577,9 +569,7 @@ class TestFullWorkflowRouting:
             "verify_answer",
         ]
 
-    def test_vague_question_succeeds_after_rewrite(
-        self, populated_store, memory_checkpointer
-    ):
+    def test_vague_question_succeeds_after_rewrite(self, populated_store, memory_checkpointer):
         """Vague question: 1st grade fails -> rewrite_query -> 2nd retrieve/grade succeeds."""
         llm = FakeLLMExtended(
             structured_outputs=[
@@ -603,10 +593,9 @@ class TestFullWorkflowRouting:
             top_k_candidates=2,
             max_retrieval_retries=2,
             web_fallback_enabled=True,
+            use_reranker=False,
         )
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("that red rock", app=app, settings=settings)
         assert "Mars" in res.answer
         assert res.used_web is False
@@ -629,9 +618,7 @@ class TestFullWorkflowRouting:
             answer_text="I am doing great, thank you!",
         )
         settings = Settings(min_relevant_docs=1, max_retrieval_retries=0)
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("How are you?", app=app, settings=settings)
         assert res.answer == "I am doing great, thank you!"
         assert res.citations == []
@@ -644,18 +631,16 @@ class TestFullWorkflowRouting:
             "verify_answer",
         ]
 
-    def test_tabular_question_uses_tabular_stub(
+    def test_tabular_question_without_registered_sheets_returns_not_found(
         self, populated_store, memory_checkpointer
     ):
-        """Tabular route -> tabular_query stub -> verify_answer -> END."""
+        """Tabular route when no CSV/XLSX sheets are registered -> verify -> not_found."""
         llm = FakeLLMExtended(
             structured_outputs=[RouteDecision(route="tabular")],
             answer_text="irrelevant",
         )
         settings = Settings(min_relevant_docs=1, max_retrieval_retries=0)
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("Which city has the most population?", app=app, settings=settings)
         assert "tabular_query" in res.trace
         assert "verify_answer" in res.trace
@@ -676,10 +661,10 @@ class TestFullWorkflowRouting:
                 "Jupiter is the largest [1].",  # generate
             ],
         )
-        settings = Settings(min_relevant_docs=1, top_k_candidates=2, max_retrieval_retries=0)
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
+        settings = Settings(
+            min_relevant_docs=1, top_k_candidates=2, max_retrieval_retries=0, use_reranker=False
         )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer(
             "And which is the largest?",
             chat_history=[("What planets are in the solar system?", "Mars, Jupiter, etc.")],
@@ -708,10 +693,10 @@ class TestFullWorkflowRouting:
             ],
             answer_text="Mars is fourth [1].",
         )
-        settings = Settings(min_relevant_docs=1, top_k_candidates=2, max_retrieval_retries=0)
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
+        settings = Settings(
+            min_relevant_docs=1, top_k_candidates=2, max_retrieval_retries=0, use_reranker=False
         )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("What is Mars?", app=app, settings=settings)
         assert "condense_question" in res.trace
         # Only generate calls _generate; condense_question skipped LLM
@@ -756,10 +741,9 @@ class TestFullWorkflowRouting:
             top_k_candidates=2,
             max_retrieval_retries=1,
             web_fallback_enabled=True,
+            use_reranker=False,
         )
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("Explain quantum xyz", app=app, settings=settings)
         assert "web_search" in res.trace
         assert res.used_web is True
@@ -772,9 +756,7 @@ class TestFullWorkflowRouting:
         assert fake_client.recorded_queries == ["quantum physics entanglement"]
         assert "Mars is the fourth planet" not in fake_client.recorded_queries[0]
 
-    def test_out_of_doc_web_off_terminates_not_found(
-        self, populated_store, memory_checkpointer
-    ):
+    def test_out_of_doc_web_off_terminates_not_found(self, populated_store, memory_checkpointer):
         """Out-of-doc with web OFF -> retries capped, ends at not_found."""
         llm = FakeLLMExtended(
             structured_outputs=[
@@ -792,10 +774,9 @@ class TestFullWorkflowRouting:
             top_k_candidates=2,
             max_retrieval_retries=1,
             web_fallback_enabled=False,
+            use_reranker=False,
         )
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("unknown topic", app=app, settings=settings)
         assert "not_found" in res.trace
         assert "web_search" not in res.trace
@@ -803,9 +784,7 @@ class TestFullWorkflowRouting:
         assert res.answer == NOT_FOUND_ANSWER
         assert res.trace.count("rewrite_query") == settings.max_retrieval_retries
 
-    def test_verify_failure_triggers_strict_retry(
-        self, populated_store, memory_checkpointer
-    ):
+    def test_verify_failure_triggers_strict_retry(self, populated_store, memory_checkpointer):
         """Verify fails first time -> retries generate with stricter prompt -> passes."""
         llm = FakeLLMExtended(
             structured_outputs=[
@@ -822,10 +801,9 @@ class TestFullWorkflowRouting:
             top_k_candidates=2,
             max_retrieval_retries=0,
             max_generation_retries=1,
+            use_reranker=False,
         )
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("About Mars", app=app, settings=settings)
         assert res.trace.count("generate") == 2
         assert "not_found" not in res.trace
@@ -833,9 +811,7 @@ class TestFullWorkflowRouting:
         # Verify the 2nd generate call used GENERATE_STRICT_SYSTEM
         assert llm.recorded_prompts[1][0].content == GENERATE_STRICT_SYSTEM
 
-    def test_verify_failure_retry_cap_goes_to_not_found(
-        self, populated_store, memory_checkpointer
-    ):
+    def test_verify_failure_retry_cap_goes_to_not_found(self, populated_store, memory_checkpointer):
         """Verify fails every time -> retries capped at max_generation_retries -> not_found."""
         llm = FakeLLMExtended(
             structured_outputs=[
@@ -852,10 +828,9 @@ class TestFullWorkflowRouting:
             top_k_candidates=2,
             max_retrieval_retries=0,
             max_generation_retries=1,
+            use_reranker=False,
         )
-        app = self._build(
-            populated_store, llm, checkpointer=memory_checkpointer, settings=settings
-        )
+        app = self._build(populated_store, llm, checkpointer=memory_checkpointer, settings=settings)
         res = graph_answer("About Mars", app=app, settings=settings)
         assert "not_found" in res.trace
         # 1 initial + 1 retry = 2 total generates
@@ -907,9 +882,7 @@ class TestWebSearchModule:
         assert results[0].source_type == "web"
         assert results[0].title == "Mars Facts"
         assert results[0].url == "https://nasa.gov/mars"
-        fake_instance.search.assert_called_once_with(
-            query="Mars facts", max_results=3, timeout=5.0
-        )
+        fake_instance.search.assert_called_once_with(query="Mars facts", max_results=3, timeout=5.0)
 
     def test_tavily_timeout_fails_gracefully(self, monkeypatch):
         import tavily

@@ -21,6 +21,7 @@ from citewise.graph.prompts import (
     BASELINE_QA_USER,
     UNTRUSTED_DOC_PREFIX,
     UNTRUSTED_DOC_SUFFIX,
+    sanitize_untrusted_text,
 )
 from citewise.llm import get_embeddings, get_llm
 from citewise.retrieval.vector_store import ChromaStore
@@ -39,11 +40,15 @@ def _format_context(chunks: list[tuple[Document, float]]) -> str:
     """Build a numbered context string from retrieved (Document, score) pairs."""
     parts: list[str] = []
     for idx, (doc, _score) in enumerate(chunks, 1):
-        file_name = doc.metadata.get("file_name", "unknown")
-        page = doc.metadata.get("page", "")
-        sheet = doc.metadata.get("sheet", "")
+        file_name = sanitize_untrusted_text(str(doc.metadata.get("file_name", "unknown"))).replace(
+            "\n", " "
+        )
+        page = sanitize_untrusted_text(str(doc.metadata.get("page", ""))).replace("\n", " ")
+        sheet = sanitize_untrusted_text(str(doc.metadata.get("sheet", ""))).replace("\n", " ")
         loc = f", page {page}" if page else f", sheet {sheet}" if sheet else ""
-        parts.append(f"[{idx}] (source: {file_name}{loc})\n{doc.page_content}")
+        parts.append(
+            f"[{idx}] (source: {file_name}{loc})\n{sanitize_untrusted_text(doc.page_content)}"
+        )
     return UNTRUSTED_DOC_PREFIX + "\n\n".join(parts) + UNTRUSTED_DOC_SUFFIX
 
 

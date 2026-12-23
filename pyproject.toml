@@ -31,6 +31,7 @@ dependencies = [
     "rank-bm25>=0.2.2,<1",
     "sentence-transformers>=6.3.0,<7",
     "tavily-python>=0.8.5,<1",
+    "httpx>=0.28.0,<1",
     "chardet>=7.7.0,<8",
 ]
 
@@ -66,10 +67,12 @@ warn_unused_configs = true
 module = [
     "langchain_anthropic",
     "langchain_ollama",
-    "rank_bm25",
     "pandas",
     "pymupdf",
     "pymupdf.*",
+    "ragas",
+    "ragas.*",
+    "rank_bm25",
 ]
 ignore_missing_imports = true
 

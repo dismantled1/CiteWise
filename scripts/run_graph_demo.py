@@ -67,7 +67,13 @@ def main() -> None:
             n = indexer.index_file(f)
             print(f"  {f.name} -> {n} chunks")
 
-    app = build_graph(chroma_store=chroma, llm=llm, fast_llm=fast_llm, settings=settings)
+    app = build_graph(
+        chroma_store=chroma,
+        llm=llm,
+        fast_llm=fast_llm,
+        settings=settings,
+        bm25_index=bm25,
+    )
 
     test_questions = [
         "What is the largest planet in the Solar System?",
@@ -83,7 +89,7 @@ def main() -> None:
         print(f"\nQuestion: {q}")
         res = graph_answer(
             q, app=app, chroma_store=chroma,
-            llm=llm, fast_llm=fast_llm, settings=settings,
+            llm=llm, fast_llm=fast_llm, settings=settings, bm25_index=bm25,
         )
         print(f"Answer: {res.answer}")
         print(f"Confidence: {res.confidence:.2f}")

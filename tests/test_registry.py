@@ -83,9 +83,7 @@ class TestDocumentRegistryUpdates:
         assert rec.status == DocStatus.INDEXED
         assert rec.chunk_count == 10
 
-    def test_update_status_without_chunk_count(
-        self, registry: DocumentRegistry
-    ) -> None:
+    def test_update_status_without_chunk_count(self, registry: DocumentRegistry) -> None:
         registry.register("doc1", "file.pdf", "h1")
         registry.update_status("doc1", DocStatus.FAILED)
 

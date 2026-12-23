@@ -82,7 +82,9 @@ class TestChromaStore:
         self.store.add_documents(docs)
 
         results = self.store.similarity_search(
-            "planet", k=5, where={"doc_id": "a"},
+            "planet",
+            k=5,
+            where={"doc_id": "a"},
         )
         assert len(results) == 1
         assert results[0][0].metadata["doc_id"] == "a"
@@ -104,3 +106,19 @@ class TestChromaStore:
     def test_add_empty_list(self):
         self.store.add_documents([])
         assert self.store.count() == 0
+
+    def test_delete_without_embedding_fn(self, tmp_path):
+        self.store.add_documents([_make_doc("Persist me.", doc_id="del_me", chunk_index=0)])
+        assert self.store.count() == 1
+
+        raw_store = ChromaStore(
+            embedding_fn=None,
+            chroma_dir=tmp_path / "chroma",
+            collection_name="test",
+        )
+        assert raw_store.delete_by_doc_id("del_me") == 1
+        assert raw_store.count() == 0
+        with pytest.raises(RuntimeError, match="embedding_fn"):
+            raw_store.add_documents([_make_doc("Needs emb.", doc_id="x", chunk_index=0)])
+        with pytest.raises(RuntimeError, match="embedding_fn"):
+            raw_store.similarity_search("Needs emb.", k=1)

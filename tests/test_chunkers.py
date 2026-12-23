@@ -70,11 +70,7 @@ class TestStructureAwareSplitting:
         text = "# Results\n\nThe experiment showed positive results."
         doc = _make_doc(text)
         result = chunk_documents([doc], settings=_settings(chunk_size=500))
-        titles = [
-            c.metadata["section_title"]
-            for c in result
-            if "section_title" in c.metadata
-        ]
+        titles = [c.metadata["section_title"] for c in result if "section_title" in c.metadata]
         assert any("Results" in t for t in titles)
 
 

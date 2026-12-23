@@ -23,11 +23,11 @@ logger = logging.getLogger(__name__)
 
 _HEADING_RE = re.compile(
     r"^(?:"
-    r"#{1,6}\s+"                  # markdown headings
-    r"|Chapter\s+\d+"             # "Chapter 1 …"
+    r"#{1,6}\s+"  # markdown headings
+    r"|Chapter\s+\d+"  # "Chapter 1 …"
     r"|CHAPTER\s+\d+"
-    r"|\d+\.\s+[A-Z]"            # "1. Introduction"
-    r"|[A-Z][A-Z ]{4,}$"         # ALL-CAPS lines (≥5 chars)
+    r"|\d+\.\s+[A-Z]"  # "1. Introduction"
+    r"|[A-Z][A-Z ]{4,}$"  # ALL-CAPS lines (≥5 chars)
     r")",
     re.MULTILINE,
 )
@@ -133,9 +133,7 @@ def _force_split(text: str, chunk_size: int, chunk_overlap: int) -> list[str]:
     # Try splitting on sentence boundaries first
     sentences = re.split(r"(?<=[.!?])\s+", text)
     if len(sentences) > 1:
-        return _split_text_by_size(
-            "\n\n".join(sentences), chunk_size, chunk_overlap
-        )
+        return _split_text_by_size("\n\n".join(sentences), chunk_size, chunk_overlap)
 
     # Last resort: hard split on whitespace boundaries
     words = text.split()
@@ -244,9 +242,7 @@ def chunk_documents(
             if heading:
                 parent_meta["section_title"] = heading
 
-            result.append(
-                Document(page_content=parent_text, metadata=parent_meta)
-            )
+            result.append(Document(page_content=parent_text, metadata=parent_meta))
             global_idx += 1
 
             # If the parent is already small enough, no children needed
@@ -271,9 +267,7 @@ def chunk_documents(
                 if heading:
                     child_meta["section_title"] = heading
 
-                result.append(
-                    Document(page_content=child_text, metadata=child_meta)
-                )
+                result.append(Document(page_content=child_text, metadata=child_meta))
                 global_idx += 1
 
     logger.info(

@@ -21,7 +21,11 @@ SAMPLES_DIR = Path(__file__).resolve().parent.parent / "data" / "samples"
 
 @pytest.fixture(scope="session", autouse=True)
 def generate_samples() -> None:
-    """Generate sample files once before the test session."""
+    """Generate sample files only if any expected sample is missing."""
+    required = ("sample.pdf", "sample.docx", "sample.txt", "planets.csv", "world_data.xlsx")
+    if all((SAMPLES_DIR / name).exists() for name in required):
+        return
+
     import subprocess
     import sys
 

@@ -1,0 +1,37 @@
+# Version control & local secrets
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Virtual environments & caches
+.venv
+venv
+env
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.pre-commit-config.yaml
+.github
+
+# Local runtime state & user data (never bake into image)
+data/uploads/
+data/chroma/
+data/bm25_index.pkl
+data/eval/results/
+data/*.db
+data/*.db-*
+*.log
+
+# Tests, IDE, and OS files
+tests
+.vscode
+.idea
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
